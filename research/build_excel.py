@@ -56,7 +56,33 @@ for c in companies:
         continue
     seen.add(key)
     uniq.append(c)
-companies = uniq
+
+# only PRIVATE company portals: drop public / sector contracting authorities
+# (their tenders are published on public portals anyway)
+removed_public = [c for c in uniq if low(c.get("oeffentlicher_auftraggeber_oder_sektor")).startswith("ja")]
+companies = [c for c in uniq if not low(c.get("oeffentlicher_auftraggeber_oder_sektor")).startswith("ja")]
+print("removed public/sector:", len(removed_public), file=sys.stderr)
+
+# strip sentences that point to public tender sources (TED, national platforms, aggregators)
+PUB = re.compile(r"TED|data\.gv|oeffentlichevergabe|öffentlichevergabe|\bUSP\b|ANKÖ|auftrag\.at|service\.bund|DTVP|"
+                 r"Vergabemarktplatz|Kerndaten|Bekanntmachungsservice|e-?Vergabe|vemap|ProVia|DTAD|ibau|Vergabe24|Subreport", re.I)
+
+def strip_public(v):
+    txt = s(v)
+    if not txt or not PUB.search(txt):
+        return txt
+    segs = re.split(r"(?<=[;.])(?<!\b\w\.)\s+", txt)
+    kept = [g for g in segs if not PUB.search(g)]
+    return " ".join(kept).strip().rstrip(";").strip()
+
+SEKTOR_NOTE = re.compile(r"Sektorenauftraggeber|öffentliche[rn]? Auftraggeber|Sektor 'Flughäfen'", re.I)
+
+for c in companies:
+    for fld in ("alternative_zugangswege", "alerts_rss_newsletter", "api_details", "weitere_portale", "sichtbarkeit_details"):
+        c[fld] = strip_public(c.get(fld))
+    # notes about public-procurement classification are irrelevant for private portals
+    segs = re.split(r"(?<=[;.])(?<!\b\w\.)\s+", s(c.get("anmerkungen")))
+    c["anmerkungen"] = " ".join(g for g in segs if not (PUB.search(g) or SEKTOR_NOTE.search(g))).strip().rstrip(";").strip()
 
 # ---------------------------------------------------------------- symbol rules
 def sym_jtn(v):
@@ -101,16 +127,15 @@ def sym_kontakt(v):
 
 
 def abruf(c):
-    login, api, sek = sym_jtn(c.get("ausschreibungen_ohne_login")), sym_api(c.get("oeffentliche_api")), sym_jtn(c.get("oeffentlicher_auftraggeber_oder_sektor"))
+    login, api = sym_jtn(c.get("ausschreibungen_ohne_login")), sym_api(c.get("oeffentliche_api"))
     if api == OK:
         return OK
-    if login in (OK, PART) or sek in (OK, PART):
+    if login in (OK, PART):
         return PART
     return NO
 
 def begruendung(c):
     login = sym_jtn(c.get("ausschreibungen_ohne_login"))
-    sek = sym_jtn(c.get("oeffentlicher_auftraggeber_oder_sektor"))
     api = sym_api(c.get("oeffentliche_api"))
     parts = []
     if api == OK:
@@ -119,10 +144,6 @@ def begruendung(c):
         parts.append("Ausschreibungsliste öffentlich ohne Login: Lesen, Verlinken und Benachrichtigen ist grds. zulässig, solange keine technische Sperre umgangen wird (BGH I ZR 224/12). Systematisches Kopieren begrenzt durch Datenbankschutz (§ 87b UrhG DE / § 76d UrhG AT) und TDM-Nutzungsvorbehalt (§ 44b UrhG / § 42h Abs 6 UrhG) – robots.txt/AGB respektieren, nur Metadaten + Link.")
     elif login == PART:
         parts.append("Teilweise öffentlich sichtbar: nur die öffentlichen Metadaten dürfen beobachtet/verlinkt werden; alles hinter Login nur mit Zustimmung.")
-    if sek == OK:
-        parts.append("Öffentlicher bzw. Sektorenauftraggeber: Vergaben über EU-Schwelle müssen auf TED (CC BY 4.0, offene API) bzw. nationalen Plattformen bekanntgemacht werden → diese Teilmenge ist frei nutzbar.")
-    elif sek == PART:
-        parts.append("Teilweise Sektorenauftraggeber (z. B. Netz-/Energie-/Verkehrstöchter): deren oberschwellige Vergaben erscheinen auf TED → frei nutzbar; private Konzern-Anfragen nicht.")
     if login in (NO, UNK) and api != OK:
         prefix = ("Öffentliche Sichtbarkeit noch nicht geprüft. Für die Bewertung gilt der Normalfall großer Konzerne: "
                   if login == UNK else "")
@@ -131,11 +152,8 @@ def begruendung(c):
 
 def empfehlung(c):
     login = sym_jtn(c.get("ausschreibungen_ohne_login"))
-    sek = sym_jtn(c.get("oeffentlicher_auftraggeber_oder_sektor"))
     mand = sym_mandat(c.get("registrierung"))
     steps = []
-    if sek in (OK, PART):
-        steps.append("1) Öffentliche Bekanntmachungen automatisch über TED-API / oeffentlichevergabe.de bzw. data.gv.at-Kerndaten abrufen")
     if login in (OK, PART):
         steps.append(f"{len(steps)+1}) Öffentliche Ausschreibungsliste beobachten (nur Titel/Frist/Link, mit Quellenverweis; vorab schriftliches OK einholen)")
     if mand == OK:
@@ -187,11 +205,11 @@ cols = [
     ("Nr", 5), ("Land", 6), ("Branche", 16), ("Unternehmen", 26), ("Konzern", 16), ("Umsatz ca. (Mrd €)", 9),
     ("Portal (Name)", 24), ("Portal-URL", 30), ("Plattform / Technik", 16),
     ("Ausschreibungen ohne Login sichtbar", 11), ("Registrierung", 18), ("Öffentliche API", 10),
-    ("Abruf durch AlpX OHNE Vereinbarung zulässig?", 13), ("Öffentl. Auftraggeber / Sektor (TED-Pflicht)", 12),
+    ("Abruf durch AlpX OHNE Vereinbarung zulässig?", 13),
     ("Lieferanten-Mandat möglich?", 11), ("Kooperation per E-Mail/Kontakt anfragbar?", 12), ("RSS / Alert / öffentl. Liste", 10),
     ("Priorität für AlpX", 20), ("Empfohlener Zugangsweg", 48), ("Rechtliche Einordnung (Begründung)", 60),
     ("Sichtbarkeit – Details", 40), ("API – Details", 36), ("Nutzungsbedingungen (Auszug)", 40), ("Nutzungsbedingungen-URL", 28),
-    ("Öffentliche Bekanntmachungen (wo)", 30), ("Alerts / RSS / Newsletter", 26), ("Kontakt Einkauf (generisch)", 28),
+    ("Alerts / RSS / Newsletter", 26), ("Kontakt Einkauf (generisch)", 28),
     ("Alternative Zugangswege (Details)", 44), ("Weitere Portale / Einheiten", 30), ("Verifiziert", 10), ("Konfidenz", 10),
     ("Anmerkungen", 40), ("Quellen", 50),
 ]
@@ -199,7 +217,7 @@ ws["A1"] = "Private Ausschreibungs- & Lieferantenportale großer Unternehmen in 
 ws["A1"].font = f_title
 ws["A2"] = (f"Stand {STAND} · Recherche über Websuche (öffentliche Seiten, keine Logins). "
             f"Legende: {OK} ja · {PART} teilweise/eingeschränkt · {NO} nein · {UNK} unklar. "
-            "Spalten J–R = Raster, Bewertung in M ist eine rechtliche Ersteinschätzung, keine Rechtsberatung (siehe Blatt 'Rechtslage DE-AT').")
+            "Spalten J–Q = Raster, Bewertung in M ist eine rechtliche Ersteinschätzung, keine Rechtsberatung (siehe Blatt 'Rechtslage DE-AT').")
 ws["A2"].font = f_sub
 HR = 4
 header_row(ws, HR, [c[0] for c in cols], [c[1] for c in cols])
@@ -224,28 +242,28 @@ for i, c in enumerate(companies, start=1):
         i, s(c.get("land")).upper(), s(c.get("branche")), s(c.get("unternehmen")), s(c.get("konzern")), umsatz,
         s(c.get("portal_name")), s(c.get("portal_url")), s(c.get("plattform")),
         sym_jtn(c.get("ausschreibungen_ohne_login")), s(c.get("registrierung")), sym_api(c.get("oeffentliche_api")),
-        abruf(c), sym_jtn(c.get("oeffentlicher_auftraggeber_oder_sektor")),
+        abruf(c),
         sym_mandat(c.get("registrierung")), sym_kontakt(c.get("einkauf_kontakt")),
         sym_nonempty(c.get("alerts_rss_newsletter")),
         None,  # priority formula
         empfehlung(c), begruendung(c),
         s(c.get("sichtbarkeit_details")), s(c.get("api_details")), s(c.get("nutzungsbedingungen")), s(c.get("nutzungsbedingungen_url")),
-        s(c.get("oeffentliche_bekanntmachungen")), s(c.get("alerts_rss_newsletter")), s(c.get("einkauf_kontakt")),
+        s(c.get("alerts_rss_newsletter")), s(c.get("einkauf_kontakt")),
         s(c.get("alternative_zugangswege")), s(c.get("weitere_portale")), s(c.get("verifiziert")), s(c.get("konfidenz")),
         s(c.get("anmerkungen")), s(c.get("quellen")),
     ]
     for j, v in enumerate(row, start=1):
         cell = ws.cell(row=r, column=j, value=v)
         cell.font, cell.alignment, cell.border = f_base, wrap_top, border
-    # priority formula: J=login, L=api, N=sektor, O=mandat
-    ws.cell(row=r, column=18, value=(
-        f'=IF(OR(L{r}="{OK}",J{r}="{OK}",N{r}="{OK}"),"A – öffentliche Daten sofort nutzbar",'
-        f'IF(OR(J{r}="{PART}",N{r}="{PART}"),"B – teilweise öffentlich + Kooperation",'
-        f'IF(O{r}="{OK}","C – über Lieferanten-Mandat / Kooperation","D – nur über Kooperation")))'))
-    ws.cell(row=r, column=18).font = f_bold
-    for j in (1, 2, 6, 10, 12, 13, 14, 15, 16, 17, 30, 31):
+    # priority formula: J=login, L=api, N=mandat
+    ws.cell(row=r, column=17, value=(
+        f'=IF(OR(L{r}="{OK}",J{r}="{OK}"),"A – Ausschreibungen öffentlich einsehbar",'
+        f'IF(J{r}="{PART}","B – teilweise einsehbar + Kooperation",'
+        f'IF(N{r}="{OK}","C – über Lieferanten-Mandat / Kooperation","D – nur über Kooperation")))'))
+    ws.cell(row=r, column=17).font = f_bold
+    for j in (1, 2, 6, 10, 12, 13, 14, 15, 16, 28, 29):
         ws.cell(row=r, column=j).alignment = center
-    for j in (10, 12, 13, 14, 15, 16, 17):
+    for j in (10, 12, 13, 14, 15, 16):
         ws.cell(row=r, column=j).font = f_sym
     ws.cell(row=r, column=6).number_format = '0.0;-0.0;"–"'
     url = s(c.get("portal_url"))
@@ -254,20 +272,21 @@ for i, c in enumerate(companies, start=1):
         ws.cell(row=r, column=8).font = f_link
     tou = s(c.get("nutzungsbedingungen_url"))
     if tou.startswith("http"):
-        ws.cell(row=r, column=24).hyperlink = tou
-        ws.cell(row=r, column=24).font = f_link
+        ws.cell(row=r, column=23).hyperlink = tou
+        ws.cell(row=r, column=23).font = f_link
     ws.row_dimensions[r].height = 150
     r += 1
 last = r - 1
 if last >= HR + 1:
-    add_symbol_cf(ws, f"J{HR+1}:Q{last}")
-    ws.conditional_formatting.add(f"R{HR+1}:R{last}", FormulaRule(formula=[f'LEFT(R{HR+1},1)="A"'], fill=fill_ok))
-    ws.conditional_formatting.add(f"R{HR+1}:R{last}", FormulaRule(formula=[f'LEFT(R{HR+1},1)="B"'], fill=fill_part))
-    ws.conditional_formatting.add(f"R{HR+1}:R{last}", FormulaRule(formula=[f'LEFT(R{HR+1},1)="D"'], fill=fill_no))
-    ws.conditional_formatting.add(f"AD{HR+1}:AD{last}", FormulaRule(formula=[f'LEFT(AD{HR+1},4)="nein"'], fill=fill_no))
+    add_symbol_cf(ws, f"J{HR+1}:P{last}")
+    ws.conditional_formatting.add(f"Q{HR+1}:Q{last}", FormulaRule(formula=[f'LEFT(Q{HR+1},1)="A"'], fill=fill_ok))
+    ws.conditional_formatting.add(f"Q{HR+1}:Q{last}", FormulaRule(formula=[f'LEFT(Q{HR+1},1)="B"'], fill=fill_part))
+    ws.conditional_formatting.add(f"Q{HR+1}:Q{last}", FormulaRule(formula=[f'LEFT(Q{HR+1},1)="D"'], fill=fill_no))
+    ws.conditional_formatting.add(f"AB{HR+1}:AB{last}", FormulaRule(formula=[f'LEFT(AB{HR+1},4)="nein"'], fill=fill_no))
     dv = DataValidation(type="list", formula1=f'"{OK},{PART},{NO},{UNK}"', allow_blank=True)
     ws.add_data_validation(dv)
-    dv.add(f"J{HR+1}:Q{last}")
+    dv.add(f"J{HR+1}:J{last}")
+    dv.add(f"L{HR+1}:P{last}")
 ws.freeze_panes = ws.cell(row=HR + 1, column=5)
 ws.auto_filter.ref = f"A{HR}:{get_column_letter(len(cols))}{max(last, HR+1)}"
 MATRIX_LAST = max(last, HR + 1)
@@ -278,7 +297,7 @@ pcols = [("Plattform", 24), ("Kategorie", 20), ("Anbieter-Land", 9), ("Genutzt v
          ("Öffentlich durchsuchbare Ausschreibungen", 12), ("Öffentliche API", 10), ("Drittzugriff erlaubt?", 12),
          ("Sichtbarkeit – Details", 40), ("API – Details", 44), ("Nutzungsbedingungen (Auszug)", 44), ("Nutzungsbedingungen-URL", 28),
          ("Partner-/Lizenzprogramm", 36), ("Kontakt", 28), ("Einschätzung für AlpX", 50), ("Konfidenz", 10), ("Quellen", 50)]
-wp["A1"] = "Plattformen hinter den Portalen · öffentliche Datenquellen · Aggregatoren"
+wp["A1"] = "Plattformen hinter den privaten Lieferanten- und Nachunternehmerportalen"
 wp["A1"].font = f_title
 wp["A2"] = f"Viele Konzerne nutzen dieselbe Technik (SAP Ariba, SupplyOn, Coupa …) – deren Regeln gelten dann für alle Kunden der Plattform. Legende wie Matrix."
 wp["A2"].font = f_sub
@@ -294,7 +313,8 @@ def sym_dritt(v):
         return NO
     return UNK
 
-cat_order = {"Öffentliche Datenquelle": 0, "Private E-Sourcing-Plattform": 1, "Bau-Nachunternehmerplattform": 2, "Kommerzieller Aggregator": 3}
+cat_order = {"Private E-Sourcing-Plattform": 1, "Bau-Nachunternehmerplattform": 2}
+platforms = [p for p in platforms if s(p.get("kategorie")) in cat_order]  # only private platforms
 platforms.sort(key=lambda p: (cat_order.get(s(p.get("kategorie")), 9), s(p.get("plattform"))))
 pr = 5
 for p in platforms:
@@ -332,52 +352,47 @@ wl["A2"].font = f_sub
 lcols = [("Szenario / Thema", 30), ("Ampel", 8), ("Deutschland", 60), ("Österreich", 60), ("Konsequenz für AlpX", 55), ("Quellen / Normen", 45)]
 header_row(wl, 4, [c[0] for c in lcols], [c[1] for c in lcols])
 legal = [
-    ("1. Öffentliche Bekanntmachungen (TED, nationale Plattformen)", OK,
-     "Öffentliche Auftraggeber und Sektorenauftraggeber (Energie, Wasser, Verkehr, Post – GWB §§ 98–100, SektVO) müssen Vergaben oberhalb der EU-Schwellenwerte EU-weit auf TED bekanntmachen; national zusätzlich über Bekanntmachungsservice / oeffentlichevergabe.de (Datenservice Öffentlicher Einkauf).",
-     "BVergG 2018: Oberschwellenvergaben auf TED; Kerndaten-Bekanntmachungen als Open Data (data.gv.at), zusätzlich Plattformen wie auftrag.at, ANKÖ, vemap, ProVia.",
-     "Frei nutzbar. TED-Inhalte stehen unter CC BY 4.0 (kommerzielle Weiterverwendung mit Quellenangabe erlaubt), TED hat eine offene API. Das ist die rechtssicherste Datenbasis – deckt aber nur den öffentlich-rechtlichen Teil (z. B. DB, ÖBB, Verbund, Netzbetreiber, Stadtwerke) ab.",
-     "TED Legal Notice (ted.europa.eu/en/legal-notice) – CC BY 4.0; Beschluss 2011/833/EU; GWB/SektVO; BVergG 2018"),
-    ("2. Öffentlich sichtbare Ausschreibungslisten auf Firmenwebsites (ohne Login)", PART,
+    ("1. Öffentlich sichtbare Ausschreibungslisten auf Firmenwebsites (ohne Login)", PART,
      "BGH I ZR 224/12 (30.04.2014, Ryanair): Screen Scraping ist nicht per se unlauter; unzulässig erst, wenn technische Schutzmaßnahmen umgangen werden. AGB-Verbote binden Nicht-Vertragspartner nur eingeschränkt. Grenzen: Datenbankschutz sui generis (§§ 87a, 87b UrhG – keine Entnahme wesentlicher Teile, keine systematische Entnahme unwesentlicher Teile); EuGH C-762/19 CV-Online: Verletzung nur, wenn die Investition des Datenbankherstellers beeinträchtigt wird. TDM-Schranke § 44b UrhG erlaubt Vervielfältigung zur Analyse (auch kommerziell), außer bei maschinenlesbarem Nutzungsvorbehalt.",
      "Datenbankschutz §§ 76c, 76d UrhG (OGH 4 Ob 252/01i; Firmenbuch-Entscheidungen 4 Ob 17/02g, 4 Ob 11/07g). TDM: § 42h Abs 6 UrhG mit Nutzungsvorbehalt (maschinenlesbar bei Online-Werken). Lauterkeit nach § 1 UWG. Keine spezifische OGH-Rechtsprechung zu Scraping gefunden → höhere Rechtsunsicherheit.",
      "Eingeschränkt zulässig: Titel, Frist, Auftraggeber + Link zur Originalquelle indexieren und Kunden benachrichtigen ist vertretbar. Nicht die komplette Datenbank spiegeln, keine Unterlagen kopieren, robots.txt / TDM-Vorbehalt / AGB respektieren, schonende Abrufrate. Empfehlung: Betreiber vorab informieren und schriftliches OK einholen.",
      "BGH I ZR 224/12; EuGH C-202/12 Innoweb; EuGH C-762/19 CV-Online; § 44b, §§ 87a ff. UrhG (DE); §§ 42h, 76c ff. UrhG (AT)"),
-    ("3. Login-geschützte Portale mit EIGENEM AlpX-Account", NO,
+    ("2. Login-geschützte Portale mit EIGENEM AlpX-Account", NO,
      "Mit der Registrierung werden die Portal-Nutzungsbedingungen Vertragsbestandteil. Verbote automatisierter Zugriffe und der Weitergabe an Dritte sind dann vertraglich bindend (EuGH C-30/14 Ryanair/PR Aviation: vertragliche Beschränkungen sind zulässig, gerade wenn kein gesetzlicher Datenbankschutz besteht). Registrierung als 'Lieferant' ohne Lieferabsicht = Täuschung über den Zweck → Sperre, ggf. Schadenersatz.",
      "Gleiches Ergebnis über das Vertragsrecht (ABGB). Zusätzlich § 864a ABGB (ungewöhnliche Klauseln) – ändert aber nichts am Grundsatz.",
      "Nicht zulässig ohne ausdrückliche Zustimmung des Portalbetreibers bzw. Auftraggebers. AlpX sollte sich nicht als Schein-Lieferant registrieren.",
      "EuGH C-30/14; AGB der jeweiligen Portale (Blatt 'Matrix', Spalte Nutzungsbedingungen)"),
-    ("4. Login mit Zugangsdaten eines Kunden (Lieferant gibt AlpX sein Passwort)", NO,
+    ("3. Login mit Zugangsdaten eines Kunden (Lieferant gibt AlpX sein Passwort)", NO,
      "§ 202a StGB (Ausspähen von Daten): strafbar ist der unbefugte Zugang zu besonders gesicherten Daten, die nicht für den Täter bestimmt sind; maßgeblich ist der Wille dessen, der über die Daten verfügt (Portalbetreiber/Auftraggeber), nicht nur des Account-Inhabers. Die Nutzung fremder Zugangsdaten gilt als Überwindung der Zugangssicherung. Zumindest Vertragsverstoß des Kunden, wenn die AGB persönliche Zugangsdaten vorschreiben.",
      "§ 118a StGB (seit 1.9.2023 bis zu 2 Jahre): verlangt Überwindung einer spezifischen Sicherheitsvorkehrung + Ausspähungs-/Schädigungsabsicht; Ermächtigungsdelikt. Mit Einwilligung des Account-Inhabers ist eine Strafbarkeit eher fernliegend, der AGB-Verstoß bleibt.",
      "Kein Passwort-Sharing / kein Scraping im Kundenaccount. Zulässig ist: Der Kunde legt – wo die Plattform das erlaubt – einen eigenen Benutzer für AlpX als Dienstleister/Agent an (z. B. sehen die SAP-Business-Network-Bedingungen ausdrücklich Nutzer vor, die als 'consultant or agent of a third party' handeln), oder er leitet die E-Mail-Einladungen an AlpX weiter.",
      "§ 202a StGB; § 118a StGB (BGBl. I 99/2023); SAP Business Network Terms of Use"),
-    ("5. Vertraulichkeit der Anfrageunterlagen (RFQ, Leistungsverzeichnis, Pläne)", PART,
+    ("4. Vertraulichkeit der Anfrageunterlagen (RFQ, Leistungsverzeichnis, Pläne)", PART,
      "Anfrageunterlagen privater Auftraggeber sind regelmäßig vertraulich (Einkaufs-AGB, NDA, Portal-AGB); Schutz zusätzlich nach GeschGehG, wenn angemessene Geheimhaltungsmaßnahmen bestehen. Weitergabe an Dienstleister meist nur zulässig, wenn die Klausel Berater/Erfüllungsgehilfen mit gleicher Geheimhaltungspflicht erlaubt.",
      "Geschäftsgeheimnisschutz §§ 26a ff. UWG + vertragliche NDAs; gleiche Logik.",
      "Mit Kunden Mandatsvertrag inkl. 'back-to-back'-Geheimhaltung schließen; Unterlagen nur für genau diesen Kunden verarbeiten, nicht für das Matching anderer Kunden verwenden, nach Ende löschen.",
      "GeschGehG (DE); §§ 26a–26j UWG (AT)"),
-    ("6. Weiterverteilung privater Ausschreibungen an andere Unternehmen (Matching)", NO,
+    ("5. Weiterverteilung privater Ausschreibungen an andere Unternehmen (Matching)", NO,
      "Ohne Zustimmung des Auftraggebers liegt i. d. R. ein Verstoß gegen Vertraulichkeit/AGB vor, ggf. auch gegen den Datenbankschutz.",
      "Gleiches Ergebnis.",
      "Matching privater Anfragen an Dritte nur mit Opt-in des Auftraggebers (Buyer-Kooperation: der Konzern nutzt AlpX aktiv als zusätzlichen Kanal zur Lieferantensuche). Das ist zugleich das stärkste Geschäftsmodell.",
      "Vertragsrecht; GeschGehG; §§ 87b UrhG / 76d UrhG"),
-    ("7. Kooperation / Datenlizenz mit dem Auftraggeber oder der Plattform", OK,
+    ("6. Kooperation / Datenlizenz mit dem Auftraggeber oder der Plattform", OK,
      "Vertraglich frei gestaltbar (Datenfeed, Schnittstelle, Weiterleitung von Anfragen, Lieferanten-Scouting-Auftrag).",
      "Gleiches Ergebnis.",
-     "Rechtssicherster Weg zu privaten Daten. Ansatzpunkte: Einkauf/Supplier Management, Lieferantentage, Partnerprogramme der Plattformen (SAP, Coupa, SupplyOn …), Lizenz bei Aggregatoren (z. B. DTAD, ibau).",
+     "Rechtssicherster Weg zu privaten Daten. Ansatzpunkte: Einkauf/Supplier Management, Lieferantentage, Partnerprogramme der Plattformen (SAP, Coupa, SupplyOn …).",
      "—"),
-    ("8. Lieferanten-Mandat (AlpX arbeitet im Auftrag eines registrierten Lieferanten)", PART,
+    ("7. Lieferanten-Mandat (AlpX arbeitet im Auftrag eines registrierten Lieferanten)", PART,
      "Zulässig, wenn der Lieferant selbst registriert ist und AlpX nur die ihm zugegangenen Anfragen in seinem Auftrag auswertet (Dienstleister/Auftragsverarbeiter, NDA). Portal-AGB prüfen (Zusatznutzer, Weitergabe an Berater).",
      "Gleiches Ergebnis.",
      "Skalierbar über die eigenen Kunden: 'Bring your own portal access'. Technisch: E-Mail-Weiterleitung der Benachrichtigungen oder eigener Benutzer im Kunden-Account (nur wo erlaubt) – kein Scraping.",
      "Portal-AGB; DSGVO Art. 28 (Auftragsverarbeitung)"),
-    ("9. Datenschutz (Ansprechpartner in Ausschreibungen)", PART,
+    ("8. Datenschutz (Ansprechpartner in Ausschreibungen)", PART,
      "Namen/E-Mails von Einkäufern sind personenbezogene Daten. Verarbeitung auf berechtigtes Interesse stützbar (Art. 6 Abs. 1 lit. f DSGVO), Informationspflicht Art. 14 DSGVO beachten, Datenminimierung.",
      "DSGVO + DSG; gleiche Logik.",
      "Personendaten minimieren, für Kontakte nur funktionale Adressen (einkauf@…) speichern.",
      "DSGVO Art. 6, 14"),
-    ("10. Erstkontakt per E-Mail an Einkaufsabteilungen", PART,
+    ("9. Erstkontakt per E-Mail an Einkaufsabteilungen", PART,
      "§ 7 Abs. 2 UWG: Werbe-E-Mails brauchen grundsätzlich eine Einwilligung; im B2B-Bereich nach der Rechtsprechung strenger Maßstab. Ein individuelles, sachliches Kooperationsanschreiben an eine veröffentlichte Einkaufsadresse ist risikoärmer als Werbung, aber nicht risikofrei.",
      "§ 174 TKG 2021: E-Mail-Direktwerbung ohne vorherige Einwilligung ist grundsätzlich unzulässig – auch gegenüber Unternehmen.",
      "Erstkontakt bevorzugt über Kontakt-/Lieferantenformulare der Unternehmen, Lieferantentage/Messen, persönliche Netzwerke (Warm Intro) oder LinkedIn; E-Mails nur einzeln, individuell und sachlich (Kooperationsanfrage, kein Massenversand). Vorlage siehe Blatt 'Zugangswege & Vorlagen'.",
@@ -403,25 +418,19 @@ wz["A1"].font = f_title
 zcols = [("#", 5), ("Zugangsweg", 34), ("Zulässig?", 9), ("Reichweite", 30), ("Aufwand", 18), ("So geht's", 70)]
 header_row(wz, 3, [c[0] for c in zcols], [c[1] for c in zcols])
 ways = [
-    (1, "Öffentliche Vergabedaten per API (TED, oeffentlichevergabe.de, data.gv.at Kerndaten)", OK,
-     "Alle öffentlichen + Sektorenauftraggeber (Bahn, Netze, Energie, Kommunen, Flughäfen …)", "niedrig – technisch",
-     "TED-API v3 anbinden (CC BY 4.0, Quellenangabe), DE-Bekanntmachungsservice und AT-Kerndaten (Open Data) ergänzen; nach CPV/NUTS filtern und matchen."),
-    (2, "Kooperation mit dem Auftraggeber (Buyer-Side)", OK,
+    (1, "Kooperation mit dem Auftraggeber (Buyer-Side)", OK,
      "Genau die Konzerne, die mitmachen – dafür auch private RFQs und Lieferantensuche", "hoch – Vertrieb",
      "Einkauf/Lieferantenmanagement ansprechen: AlpX als zusätzlicher Kanal, um neue Lieferanten zu finden (Lieferantenscouting, Matching). Ausschreibungen werden vom Auftraggeber freigegeben (Feed/Export/Weiterleitung) → voll legal, auch Weitergabe an Dritte."),
-    (3, "Lieferanten-Mandat (Kunde ist registrierter Lieferant)", PART,
+    (2, "Lieferanten-Mandat (Kunde ist registrierter Lieferant)", PART,
      "Alle Portale, bei denen AlpX-Kunden registriert sind", "mittel – Onboarding je Kunde",
      "Kunde registriert sich selbst (z. B. SupplyOn, SAP Business Network, VW Group Supply, Strabag SPS), leitet Einladungen/Benachrichtigungen an AlpX weiter oder legt – wo erlaubt – einen AlpX-Benutzer an. Mandatsvertrag + NDA. Kein Passwort-Sharing, kein Scraping."),
-    (4, "Partnerprogramme der Plattformen (SAP, Coupa, SupplyOn, Jaggaer …)", PART,
+    (3, "Partnerprogramme der Plattformen (SAP, Coupa, SupplyOn, Jaggaer …)", PART,
      "Alle Kunden einer Plattform (sehr groß)", "hoch – Partnerschaft",
      "Als App/Integrationspartner listen lassen (z. B. SAP Store/Partner Edge, Coupa App Marketplace). Gibt Zugang zu APIs im Auftrag von Kunden – nicht zu fremden Ausschreibungen. Details siehe Blatt 'Plattformen'."),
-    (5, "Datenlizenz bei Aggregatoren (z. B. DTAD, ibau, Vergabe24, auftrag.at)", PART,
-     "Öffentliche + teils private Bau-/Industrieausschreibungen", "Kosten – Lizenz",
-     "Lizenzvertrag/API für Redistribution verhandeln; Aggregatoren erfassen auch private Ausschreibungen redaktionell. Weiterverwendung nur im Rahmen der Lizenz."),
-    (6, "Öffentlich sichtbare Ausschreibungslisten auf Firmenwebsites beobachten", PART,
+    (4, "Öffentlich sichtbare Ausschreibungslisten auf Firmenwebsites beobachten", PART,
      "Einzelne Firmen mit öffentlicher Liste (siehe Matrix Spalte J = ✓)", "niedrig",
      "Nur Metadaten + Link, schonend, robots.txt/AGB respektieren; idealerweise Betreiber informieren und OK einholen."),
-    (7, "Scraping hinter Login / Schein-Registrierung / Passwort-Sharing", NO,
+    (5, "Scraping hinter Login / Schein-Registrierung / Passwort-Sharing", NO,
      "—", "—", "Nicht machen: AGB-Verstoß, Vertraulichkeit, Datenbankschutz, Strafrechtsrisiko (§ 202a StGB DE / § 118a StGB AT)."),
 ]
 zr = 4
@@ -512,16 +521,15 @@ metrics = [
     (f"Öffentliche API vorhanden ({OK})", "L", OK),
     (f"API nur für angebundene Lieferanten/EDI ({PART})", "L", PART),
     (f"Abruf durch AlpX ohne Vereinbarung zulässig ({OK})", "M", OK),
-    (f"… nur öffentlicher Teil zulässig ({PART})", "M", PART),
+    (f"… nur öffentlich einsehbarer Teil zulässig ({PART})", "M", PART),
     (f"… nicht zulässig, nur mit Zustimmung ({NO})", "M", NO),
-    (f"Öffentl./Sektorenauftraggeber → TED-Daten nutzbar ({OK})", "N", OK),
-    (f"Teilweise Sektorenauftraggeber ({PART})", "N", PART),
-    (f"Lieferanten-Mandat möglich – Selbstregistrierung offen ({OK})", "O", OK),
-    ("Priorität A – öffentliche Daten sofort nutzbar", "R", "A*"),
-    ("Priorität B – teilweise öffentlich + Kooperation", "R", "B*"),
-    ("Priorität C – über Lieferanten-Mandat / Kooperation", "R", "C*"),
-    ("Priorität D – nur über Kooperation", "R", "D*"),
-    ("Nicht per Websuche verifiziert (Spalte AD = 'nein')", "AD", "nein*"),
+    (f"Lieferanten-Mandat möglich – Selbstregistrierung offen ({OK})", "N", OK),
+    (f"Lieferanten-Mandat eingeschränkt – Freigabe/Einladung ({PART})", "N", PART),
+    ("Priorität A – Ausschreibungen öffentlich einsehbar", "Q", "A*"),
+    ("Priorität B – teilweise einsehbar + Kooperation", "Q", "B*"),
+    ("Priorität C – über Lieferanten-Mandat / Kooperation", "Q", "C*"),
+    ("Priorität D – nur über Kooperation", "Q", "D*"),
+    ("Nicht per Websuche verifiziert (Spalte AB = 'nein')", "AB", "nein*"),
 ]
 orow = 5
 for label, col, crit in metrics:
@@ -548,11 +556,11 @@ orow += 1
 KEY_START = orow
 wb._key_rows = (KEY_START,)  # placeholder for later fill
 key_points = [
-    "1. Praktisch kein privates Konzernportal (SAP Ariba, SupplyOn, Coupa, Eigenbau) bietet eine öffentliche API für Ausschreibungen. APIs/EDI gibt es nur für bereits angebundene Lieferanten bzw. für die Konzerne selbst.",
+    "1. Kein privates Konzernportal (SAP Ariba, SupplyOn, Coupa, Jaggaer, Eigenbau) bietet eine öffentliche API für Ausschreibungen. APIs/EDI gibt es nur für bereits angebundene Lieferanten bzw. für die Konzerne selbst.",
     "2. Die Inhalte privater Portale (RFQs, Unterlagen) liegen hinter Login/Einladung und sind per Nutzungsbedingungen + NDA vertraulich. Selbst abrufen (Scraping, Schein-Registrierung, Passwort-Sharing) ist für AlpX NICHT zulässig.",
-    "3. Rechtssicher und sofort nutzbar: alle öffentlichen und Sektorenauftraggeber (Bahn, Netzbetreiber, Energie, Stadtwerke, Flughäfen, ÖBB, ASFINAG …) müssen oberschwellige Vergaben auf TED veröffentlichen (CC BY 4.0, offene API).",
+    "3. Nur sehr wenige private Unternehmen zeigen Ausschreibungen ohne Login (z. B. RWE-Ausschreibungsseite mit PDFs, OMV-'Call to Tender'-PDFs). Diese dürfen mit Metadaten + Link beobachtet werden (Spalte J).",
     "4. Für private Konzernanfragen gibt es zwei legale Hebel: (a) Kooperation mit dem Einkauf (AlpX als Lieferanten-Scouting-Kanal) und (b) Mandat eigener Kunden, die dort registrierte Lieferanten sind (Einladungen weiterleiten, NDA).",
-    "5. Viele Portale erlauben Selbstregistrierung (Spalte O = ✓) – AlpX kann Kunden aktiv beim Onboarding in diese Portale helfen; das ist ein eigenes Produkt-Feature (‚Portal-Onboarding-Service‘).",
+    "5. Einige Portale erlauben Selbstregistrierung (Spalte N = ✓, z. B. Webasto, Dräxlmaier, Agrana; mit Freigabe u. a. STRABAG SPS, VW Group Supply, Rheinmetall, Infineon). AlpX kann Kunden beim Onboarding in diese Portale helfen – ein eigenes Produkt-Feature.",
     "6. Erstkontakt zum Einkauf: individuell, sachlich, bevorzugt über Lieferanten-/Kontaktformulare oder Netzwerk; in AT verlangt § 174 TKG 2021 für Werbe-E-Mails grundsätzlich eine Einwilligung – keine Massenmails.",
 ]
 for kp in key_points:
@@ -565,8 +573,8 @@ for kp in key_points:
 orow += 1
 wo.cell(row=orow, column=1, value="Blätter").font = Font(name=FONT, size=12, bold=True, color="1F3864")
 orow += 1
-for name, desc in [("Matrix", "Ein Unternehmen/Portal pro Zeile, Raster mit Hackerl/Kreuz (Spalten J–R), Details, Quellen. Filter in Kopfzeile."),
-                   ("Plattformen", "Technik hinter den Portalen (SAP Ariba, SupplyOn, Coupa …), öffentliche Datenquellen mit API, Aggregatoren."),
+for name, desc in [("Matrix", "Ein Unternehmen/Portal pro Zeile, Raster mit Hackerl/Kreuz (Spalten J–Q), Details, Quellen. Filter in Kopfzeile. Nur private Unternehmen – öffentliche/Sektorenauftraggeber sind bewusst nicht enthalten."),
+                   ("Plattformen", "Technik hinter den privaten Portalen (SAP Ariba, SupplyOn, Coupa, Jaggaer …) und Bau-Nachunternehmerplattformen (cosuno, RIB iTWO …)."),
                    ("Rechtslage DE-AT", "Was ist erlaubt? Szenario für Szenario mit Normen und Urteilen (DE + AT)."),
                    ("Zugangswege & Vorlagen", "Priorisierte Zugangswege + E-Mail-Vorlagen (Einkauf, Plattform) + Mandatsklausel.")]:
     wo.cell(row=orow, column=1, value=f"{name}: {desc}").font = f_base
